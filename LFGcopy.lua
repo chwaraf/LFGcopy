@@ -20,6 +20,67 @@ end
 local CLASS_COLORS = CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS
 
 -------------------------------------------------
+-- Levels
+-------------------------------------------------
+-- Shown next to a player's name only when that player is below the level cap
+-- of the client we are running on, so max-level groups stay uncluttered.
+-- The cap differs per game flavour (Forever 1.60.x = 60, TBC = 70, ...), so it
+-- is asked from the client instead of hardcoded.
+local LEVEL_COLOR = "|cff9d9d9d"   -- grey, muted against the class-colored name
+local LEVEL_FALLBACK_CAP = 60      -- only used if every max-level API fails
+
+-- Returns v as a plain Lua number, or nil when it is missing, not a number, or
+-- withheld from addons (WoW Forever runs the retail "secret values" system, so
+-- C_LFGList data can come back as unreadable secrets inside restrictions).
+local function PlainNumber(v)
+    if type(v) ~= "number" then return nil end
+    if type(issecretvalue) == "function" then
+        -- Wrapped in pcall: comparing/testing a secret value raises a Lua error.
+        local ok, verdict = pcall(function()
+            return issecretvalue(v) and true or false
+        end)
+        if (not ok) or verdict then return nil end
+    end
+    return v
+end
+
+-- Highest character level this client allows, for the player's own expansion.
+local cachedMaxLevel
+local function GetClientMaxLevel()
+    if cachedMaxLevel then return cachedMaxLevel end
+    local level
+    if type(GetMaxLevelForPlayerExpansion) == "function" then
+        level = PlainNumber(GetMaxLevelForPlayerExpansion())
+    end
+    if (not level or level <= 0) and type(GetMaxLevelForLatestExpansion) == "function" then
+        level = PlainNumber(GetMaxLevelForLatestExpansion())
+    end
+    if (not level or level <= 0) and type(GetMaxLevelForExpansionLevel) == "function" then
+        local expansion = PlainNumber(type(GetExpansionLevel) == "function" and GetExpansionLevel())
+        if expansion then
+            level = PlainNumber(GetMaxLevelForExpansionLevel(expansion))
+        end
+    end
+    if (not level or level <= 0) then
+        level = PlainNumber(MAX_PLAYER_LEVEL) or PlainNumber(MAX_LEVEL)
+    end
+    if not level or level <= 0 then
+        level = LEVEL_FALLBACK_CAP
+    end
+    cachedMaxLevel = level
+    return level
+end
+
+-- Text to put in front of a player's name, or "" when they are at the cap
+-- (or when the level is unknown/unreadable).
+local function LevelPrefix(level, maxLevel)
+    level = PlainNumber(level)
+    if not level or level <= 0 then return "" end
+    if maxLevel and level >= maxLevel then return "" end
+    return string.format("%s%d|r ", LEVEL_COLOR, level)
+end
+
+-------------------------------------------------
 -- Trinket owners (read from another addon's saved data)
 -------------------------------------------------
 -- Set this to the GLOBAL table name your other addon stores the names in.
@@ -314,6 +375,12 @@ frame:Hide()
 local filterTrinketOnly = false
 local filterSearch = ""   -- lowercased search string
 
+-- Level display toggles (see the buttons on the title bar).
+-- showMemberLevels: "42 Name" in front of each below-cap player.
+-- showGroupLevelRange: " [42-58]" after the member count on the leader line.
+local showMemberLevels = true
+local showGroupLevelRange = true
+
 -- forward declaration so the controls can trigger a rebuild
 local RefreshWindow
 
@@ -388,10 +455,58 @@ end)
 trinketToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
 UpdateTrinketToggle()
 
--- Search box (left of the toggle, vertically centered on the title bar)
+-- ---------------------------------------------------------------
+-- Level display toggles ("Lv" = numbers next to names, "Rng" = the
+-- [42-58] range on the leader line). Both default to on; levels only
+-- ever appear for players below the level cap of this flavour.
+-- ---------------------------------------------------------------
+-- Declared before UpdateLevelToggles so the function closes over the locals
+-- instead of resolving them as (nil) globals.
+local rangeToggle, levelToggle
+
+local function UpdateLevelToggles()
+    levelToggle:SetText(showMemberLevels and "Lv: ON" or "Lv: Off")
+    rangeToggle:SetText(showGroupLevelRange and "Rng: ON" or "Rng: Off")
+end
+
+rangeToggle = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+rangeToggle:SetSize(76, 20)
+rangeToggle:SetPoint("RIGHT", trinketToggle, "LEFT", -6, 0)
+rangeToggle:SetScript("OnClick", function()
+    showGroupLevelRange = not showGroupLevelRange
+    UpdateLevelToggles()
+    if RefreshWindow then RefreshWindow() end
+end)
+rangeToggle:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:AddLine("Show the level range of below-max members next to the group's member count")
+    GameTooltip:AddLine("e.g. Mez (5) [42-58]", 0.7, 0.7, 0.7)
+    GameTooltip:Show()
+end)
+rangeToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+levelToggle = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+levelToggle:SetSize(72, 20)
+levelToggle:SetPoint("RIGHT", rangeToggle, "LEFT", -6, 0)
+levelToggle:SetScript("OnClick", function()
+    showMemberLevels = not showMemberLevels
+    UpdateLevelToggles()
+    if RefreshWindow then RefreshWindow() end
+end)
+levelToggle:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:AddLine("Show a level in front of each member's name while they are below max level")
+    GameTooltip:AddLine("Hidden for max-level players, so level-60 groups look unchanged", 0.7, 0.7, 0.7)
+    GameTooltip:Show()
+end)
+levelToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+UpdateLevelToggles()
+
+-- Search box (left of the toggles, vertically centered on the title bar)
 local searchBox = CreateFrame("EditBox", nil, frame, "InputBoxTemplate")
 searchBox:SetSize(150, 20)
-searchBox:SetPoint("RIGHT", trinketToggle, "LEFT", -12, 0)
+searchBox:SetPoint("RIGHT", levelToggle, "LEFT", -12, 0)
 searchBox:SetAutoFocus(false)
 searchBox:SetMaxLetters(40)
 searchBox:SetScript("OnTextChanged", function(self)
@@ -549,14 +664,14 @@ local function AcquireRow(index)
 
     row.text = row:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     row.text:SetPoint("TOPLEFT", 8, -8)
-    row.text:SetWidth(280)
+    row.text:SetWidth(340)
     row.text:SetJustifyH("LEFT")
 
     -- Invisible clickable area over the leader name.
     -- Click leader once to fold/collapse the group; click again to open it.
     row.headerButton = CreateFrame("Button", nil, row)
     row.headerButton:SetPoint("TOPLEFT", row, "TOPLEFT", 4, -4)
-    row.headerButton:SetSize(300, 24)
+    row.headerButton:SetSize(350, 24)
     row.headerButton:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     row.headerButton:SetScript("OnClick", function(self, mouseButton)
         local parent = self:GetParent()
@@ -744,6 +859,7 @@ local function GetPlayers(resultID, leaderName)
                     name = clean,
                     class = player.classFilename,
                     roles = finalRoles,
+                    level = PlainNumber(player.level),
                 })
             end
         end
@@ -776,6 +892,7 @@ local function GetPlayers(resultID, leaderName)
                 name = Ambiguate(leader.name, "none"),
                 class = leader.classFilename,
                 roles = finalRoles,
+                level = PlainNumber(leader.level),
             })
         end
     end
@@ -996,6 +1113,20 @@ local function BuildGroups()
             -- Resolve players now so filters can use them, and flag trinket owners
             local players = GetPlayers(resultID, leaderName)
             local hasTrinket = false
+
+            -- Lowest/highest level among members who are below the cap of this
+            -- flavour. Both stay nil when everyone is maxed out (or when the
+            -- levels are not readable), which hides the suffix entirely.
+            local cap = GetClientMaxLevel()
+            local levelMin, levelMax
+            for _, p in ipairs(players) do
+                local lv = PlainNumber(p.level)
+                if lv and lv > 0 and lv < cap then
+                    if not levelMin or lv < levelMin then levelMin = lv end
+                    if not levelMax or lv > levelMax then levelMax = lv end
+                end
+            end
+
             for _, p in ipairs(players) do
                 if p.class == "MAGE" and OwnsTrinket(p.name) then
                     hasTrinket = true
@@ -1029,6 +1160,8 @@ local function BuildGroups()
                 listed = listed or "",
                 description = info.comment or "",
                 players = players,
+                levelMin = levelMin,
+                levelMax = levelMax,
                 hasTrinket = hasTrinket,
                 primaryRoleWeight = primaryRoleWeight,
             })
@@ -1105,6 +1238,10 @@ function RefreshWindow()
     end
     local groups = BuildGroups()
 
+    -- Level cap for the flavour we're on (Forever 1.60.x = 60, TBC = 70, ...);
+    -- anything below it gets a level number in front of the name.
+    local maxLevel = GetClientMaxLevel()
+
     local perRow = 5
     local buttonWidth = 125
     local buttonHeight = 22
@@ -1127,7 +1264,25 @@ function RefreshWindow()
         row.isCollapsed = collapsedGroups[row.groupKey] or false
 
         local foldMarker = row.isCollapsed and "+" or "-"
-        row.text:SetText(string.format("[%s] %s (%d)", foldMarker, group.leader, group.members))
+
+        -- Level range of the below-cap members, e.g. " [42-58]" or " [55]".
+        -- Follows the toggles added on the title bar; empty when everything is
+        -- at the cap or when levels are withheld.
+        local levelSuffix = ""
+        if showGroupLevelRange and group.levelMin then
+            local range
+            if group.levelMax and group.levelMax ~= group.levelMin then
+                range = string.format("%d-%d", group.levelMin, group.levelMax)
+            else
+                range = string.format("%d", group.levelMin)
+            end
+            levelSuffix = " " .. LEVEL_COLOR .. "[" .. range .. "]|r"
+        end
+
+        -- Not using string.format("[%s] %s ...") here: group.leader is plain
+        -- data now, but a % in any future field would still break the format.
+        row.text:SetText(string.format("[%s] ", foldMarker) .. (group.leader or "Unknown")
+            .. string.format(" (%d)", group.members or 0) .. levelSuffix)
         row.activity:SetText(group.listed ~= "" and ("- " .. group.listed) or "")
 
         -- Top block = leader line beside the (possibly wrapped) activity.
@@ -1173,7 +1328,8 @@ function RefreshWindow()
                 local y = startY - (currentRow * (buttonHeight + spacingY))
                 btn:ClearAllPoints()
                 btn:SetPoint("TOPLEFT", row, "TOPLEFT", x, y)
-                btn:SetText(player.name)
+                local prefix = showMemberLevels and LevelPrefix(player.level, maxLevel) or ""
+                btn:SetText(prefix .. player.name)
 
                 local fs = btn:GetFontString()
                 if player.class and CLASS_COLORS[player.class] then
@@ -1226,6 +1382,7 @@ function RefreshWindow()
 
                 -- Store current player so handlers always use fresh data
                 btn.playerName = player.name
+                btn.playerLevel = PlainNumber(player.level)
 
                 btn:SetScript("OnClick", function(self, mouseButton)
                     if mouseButton == "RightButton" then
@@ -1247,6 +1404,9 @@ function RefreshWindow()
                 btn:SetScript("OnEnter", function(self)
                     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
                     GameTooltip:AddLine(self.playerName, 1, 1, 1)
+                    if self.playerLevel then
+                        GameTooltip:AddLine(string.format("Level %d", self.playerLevel), 0.7, 0.7, 0.7)
+                    end
                     if self.ownsTrinket then
                         GameTooltip:AddLine("Owns the trinket", 1, 0.5, 0)
                     end
@@ -1466,4 +1626,4 @@ addon:SetScript("OnEvent", function(self, event, ...)
     end
 end)
 
-print("|cff00ff00LFGcopy v6.2 loaded. Use /lfgcopy or Alt+I|r")
+print("|cff00ff00LFGcopy v6.3 loaded. Use /lfgcopy or Alt+I|r")
